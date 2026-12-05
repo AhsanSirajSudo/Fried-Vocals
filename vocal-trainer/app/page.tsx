@@ -5,7 +5,7 @@ import { PitchDetector } from "pitchy";
 
 const NOTES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 const SYSTEMS = {
-  sargam: ["Sa", "re", "Re", "ga", "Ga", "Ma", "Ma'", "Pa", "dha", "Dha", "ni", "Ni"],
+  sargam: ["Sa", "re", "Re", "ga", "Ga", "Ma", "ma", "Pa", "dha", "Dha", "ni", "Ni"],
   solfege: ["Do", "Ra", "Re", "Me", "Mi", "Fa", "Fi", "Sol", "Le", "La", "Te", "Ti"],
 };
 type Mode = "none" | keyof typeof SYSTEMS;
@@ -18,20 +18,28 @@ const KEEP_SECONDS = GRAPH_SECONDS + 1;
 
 // Far-jump gate: a new pitch more than half an octave (6 semitones) away from the
 // current one is only accepted if the next few frames stay near that new pitch.
-// If the signal returns to the old range or wanders elsewhere, it is ignored.
 const FAR_JUMP_SEMITONES = 6;
-const JUMP_CLUSTER_SEMITONES = 2; // far readings must stay within this of the first far reading
-const JUMP_CONFIRM_S = 0.15; // seconds a far jump must persist before it is accepted
-// Octave errors (reading lands ~12/24 semitones from the current pitch) are folded back
-// onto the current pitch instantly, and only trusted as a real octave leap after this long.
+const JUMP_CLUSTER_SEMITONES = 2;
+const JUMP_CONFIRM_S = 0.15;
 const OCTAVE_TOLERANCE = 1.5;
 const OCTAVE_CONFIRM_S = 0.4;
 
-// B2 (MIDI 47) to D4 (MIDI 62) = 16 notes inclusive
-const DEFAULT_CENTER_MIDI = 54.5;
-const DEFAULT_NOTE_COUNT = 16;
+// Centered on F#3 (MIDI 54) so 12 notes spans C3 (48) to C4 (60)
+const DEFAULT_CENTER_MIDI = 54;
+const DEFAULT_NOTE_COUNT = 12;
 const MIN_NOTE_COUNT = 5;
 const MAX_NOTE_COUNT = 36;
+
+// Monkeytype-inspired dark warm gray & orange palette
+const PALETTE = {
+  orange: "#e59a18",
+  orangeText: "#f6b233",
+  orangeRoot: "#ffca5c",
+  trail: "#fbf0c9",
+  mutedBar: "#646669",
+  cream: "#e8e5dc",
+  labelMuted: "#8a8c91",
+};
 
 const midiToWestern = (m: number) => `${NOTES[((m % 12) + 12) % 12]}${Math.floor(m / 12) - 1}`;
 const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
@@ -59,7 +67,7 @@ function usePitchTracker(threshold: number) {
     offset: 0,
     hue: 0,
     stable: { midi: -1, count: 0 },
-    cand: { v: 0, t: 0, n: 0 }, // candidate for a large pitch jump (outlier gate)
+    cand: { v: 0, t: 0, n: 0 },
   });
   useEffect(() => { thr.current = threshold; }, [threshold]);
 
@@ -99,21 +107,17 @@ function usePitchTracker(threshold: number) {
     history.current = [];
     setListening(true);
 
-    // Returns the pitch (MIDI) to use for this frame, or null to ignore the frame.
     const confirmPitch = (raw: number, now: number): number | null => {
-      // No current pitch (start of a note after silence): accept anything.
       if (st.g === null) {
         st.cand.n = 0;
         return raw;
       }
       const d = raw - st.g;
-      // Close to the current pitch: normal frame, and cancels any pending jump.
       if (Math.abs(d) <= FAR_JUMP_SEMITONES) {
         st.cand.n = 0;
         return raw;
       }
 
-      // Far from the current pitch: track how long far readings stay consistent.
       const c = st.cand;
       if (c.n > 0 && Math.abs(raw - c.v) <= JUMP_CLUSTER_SEMITONES) {
         c.n++;
@@ -123,17 +127,14 @@ function usePitchTracker(threshold: number) {
         c.t = now;
       }
 
-      // Is it roughly a whole number of octaves away? Then it's probably an octave error.
       const k = Math.round(d / 12);
       const folded = raw - 12 * k;
       const octaveLike = k !== 0 && Math.abs(folded - st.g) <= OCTAVE_TOLERANCE;
 
       if (now - c.t >= (octaveLike ? OCTAVE_CONFIRM_S : JUMP_CONFIRM_S)) {
-        c.n = 0; // persisted long enough: treat as a real note change
+        c.n = 0;
         return raw;
       }
-      // Not confirmed yet: octave errors are folded back to the current pitch
-      // (line stays continuous), other far jumps are ignored.
       return octaveLike ? folded : null;
     };
 
@@ -147,12 +148,20 @@ function usePitchTracker(threshold: number) {
       const active = rms > thr.current;
       st.rms = lerp(st.rms, rms, rms > st.rms ? 0.18 : 0.08);
       const pct = Math.min(100, (st.rms / MAX_RMS) * 100);
-      if (bar.current) Object.assign(bar.current.style, { width: `${pct}%`, backgroundColor: active ? "#34d399" : "#64748b" });
+      if (bar.current) {
+        Object.assign(bar.current.style, {
+          width: `${pct}%`,
+          backgroundColor: active ? PALETTE.orange : PALETTE.mutedBar,
+        });
+      }
       if (vol.current && st.count % 6 === 0) vol.current.textContent = `Vol: ${pct.toFixed(1)}%`;
 
       if (!active) {
         if (++st.silence > 15) {
-          st.midi = null;
+          if (st.midi !== null) {
+            st.midi = null;
+            setNote({ midi: null, hz: 0, cents: 0 });
+          }
           if (orb.current) orb.current.style.opacity = "0";
         }
         if (st.silence > 4 && st.g !== null) {
@@ -165,7 +174,6 @@ function usePitchTracker(threshold: number) {
         const valid = clarity > 0.78 && pitch > 60 && pitch < 1200;
         if (valid) st.silence = 0;
 
-        // Original processing, now only run when the far-jump gate accepts the reading
         const used = valid ? confirmPitch(rawNote, now) : null;
         if (used !== null) {
           const raw = used;
@@ -180,14 +188,13 @@ function usePitchTracker(threshold: number) {
 
           if (orb.current && track.current) {
             const c = Math.max(-50, Math.min(50, cents));
-            st.offset = lerp(st.offset, (c / 50) * (track.current.clientWidth / 2 - 28), 0.15);
-            st.hue = lerp(st.hue, Math.pow(1 - Math.abs(c) / 50, 1.8) * 145, 0.15);
-            const color = `hsl(${Math.round(st.hue)}, 90%, 50%)`;
+            st.offset = lerp(st.offset, (c / 50) * (track.current.clientWidth / 2 - 48), 0.15);
+            st.hue = lerp(st.hue, Math.pow(1 - Math.abs(c) / 50, 1.8) * 38, 0.15);
+            const color = `hsl(${Math.round(st.hue)}, 88%, 52%)`;
             Object.assign(orb.current.style, {
               opacity: "1",
               transform: `translate3d(${st.offset.toFixed(2)}px, 0, 0)`,
               backgroundColor: color,
-              boxShadow: `0 0 18px ${color}`,
             });
           }
 
@@ -220,22 +227,22 @@ function PitchGraph({
   root,
   noteCount,
   onChangeNoteCount,
+  midi,
   western,
   relative,
   hz,
   cents,
-  inTune,
 }: {
   history: React.RefObject<HistoryPoint[]>;
   mode: Mode;
   root: number;
   noteCount: number;
   onChangeNoteCount: (next: number) => void;
+  midi: number | null;
   western: string;
   relative: string;
   hz: number;
   cents: number;
-  inTune: boolean;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const cfg = useRef({ mode, root, noteCount });
@@ -245,6 +252,10 @@ function PitchGraph({
     const canvas = canvasRef.current;
     const g = canvas?.getContext("2d");
     if (!canvas || !g) return;
+
+    const axisFont =
+      getComputedStyle(document.documentElement).getPropertyValue("--font-mono").trim() ||
+      "ui-monospace, monospace";
 
     const view = { c: DEFAULT_CENTER_MIDI, targetC: DEFAULT_CENTER_MIDI };
     let raf = 0;
@@ -270,7 +281,6 @@ function PitchGraph({
       const { mode: md, root: rt, noteCount: span } = cfg.current;
       const edgeMargin = Math.min(2, Math.max(0.6, span * 0.14));
 
-      // Scroll vertically only when live pitch nears top or bottom boundary
       const lastPt = pts[pts.length - 1];
       if (lastPt && lastPt.midi !== null && now - lastPt.t < 0.2) {
         const half = span / 2;
@@ -285,7 +295,7 @@ function PitchGraph({
       }
       view.c = lerp(view.c, view.targetC, 0.12);
 
-      const labelW = 46;
+      const labelW = 48;
       const x0 = labelW;
       const pw = W - labelW - 14;
       const bottom = view.c - span / 2;
@@ -293,14 +303,18 @@ function PitchGraph({
       const yOf = (m: number) => H - ((m - bottom) / span) * H;
       const xOf = (t: number) => x0 + (1 - (now - t) / GRAPH_SECONDS) * pw;
 
-      g.font = "600 12px ui-sans-serif, system-ui, sans-serif";
+      g.font = `600 12px ${axisFont}`;
       g.textAlign = "right";
       g.textBaseline = "middle";
       for (let m = Math.ceil(bottom); m <= Math.floor(top); m++) {
         const y = yOf(m);
         const natural = !NOTES[((m % 12) + 12) % 12].includes("#");
         const isRoot = md !== "none" && (((m - rt) % 12) + 12) % 12 === 0;
-        g.strokeStyle = isRoot ? "rgba(52,211,153,0.45)" : natural ? "rgba(148,163,184,0.22)" : "rgba(148,163,184,0.08)";
+        g.strokeStyle = isRoot
+          ? "rgba(229, 154, 24, 0.55)"
+          : natural
+            ? "rgba(216, 213, 204, 0.16)"
+            : "rgba(216, 213, 204, 0.06)";
         g.lineWidth = 1;
         g.beginPath();
         g.moveTo(x0, y);
@@ -308,7 +322,7 @@ function PitchGraph({
         g.stroke();
 
         if (md === "none" && !natural && span > 12) continue;
-        g.fillStyle = isRoot ? "#34d399" : natural ? "#94a3b8" : "#64748b";
+        g.fillStyle = isRoot ? PALETTE.orangeRoot : natural ? PALETTE.orangeText : PALETTE.labelMuted;
         const label = md === "none" ? midiToWestern(m) : SYSTEMS[md][(((m - rt) % 12) + 12) % 12];
         g.fillText(label, labelW - 8, y);
       }
@@ -330,12 +344,10 @@ function PitchGraph({
       g.beginPath();
       g.rect(x0, 0, pw + 14, H);
       g.clip();
-      g.strokeStyle = "#34d399";
+      g.strokeStyle = PALETTE.trail;
       g.lineWidth = 3.5;
       g.lineCap = "round";
       g.lineJoin = "round";
-      g.shadowColor = "rgba(52,211,153,0.6)";
-      g.shadowBlur = 8;
       for (const seg of segments) {
         if (seg.length < 2) continue;
         g.beginPath();
@@ -354,13 +366,10 @@ function PitchGraph({
       const lastSeg = segments[segments.length - 1];
       if (lastSeg && lastPt && lastPt.midi !== null && now - lastPt.t < 0.2) {
         const e = lastSeg[lastSeg.length - 1];
-        g.fillStyle = "#fff";
-        g.shadowColor = "#34d399";
-        g.shadowBlur = 12;
+        g.fillStyle = PALETTE.trail;
         g.beginPath();
         g.arc(e.x, e.y, 5.5, 0, Math.PI * 2);
         g.fill();
-        g.shadowBlur = 0;
       }
 
       raf = requestAnimationFrame(draw);
@@ -375,37 +384,40 @@ function PitchGraph({
 
   return (
     <div className="w-full max-w-4xl flex flex-col gap-2.5">
-      {/* External status bar above the graph so the canvas stays 100% unobstructed */}
+      {/* External status bar above the graph */}
       <div className="flex flex-wrap items-center justify-between gap-2 px-1">
-        {/* Live note readout */}
-        <div
-          className={`flex items-baseline gap-3 px-3.5 py-1.5 rounded-xl border transition-colors ${
-            inTune
-              ? "bg-slate-900 border-emerald-400 text-emerald-300"
-              : "bg-slate-900 border-slate-800 text-white"
-          }`}
-        >
-          <span className="text-xl font-extrabold">
-            {mode === "none" ? western : `${relative} (${western})`}
-          </span>
-          <span className="text-xs text-slate-400">
-            {hz > 0 ? `${hz} Hz (${cents >= 0 ? "+" : ""}${cents}¢)` : "Sing a note"}
-          </span>
+        <div className="flex items-baseline gap-3 px-3.5 py-1.5 rounded-md border border-[#e59a18] bg-[#282a2d]">
+          {midi === null ? (
+            <span className="text-lg font-bold tracking-tight text-[#f6b233]">Sing a note</span>
+          ) : (
+            <>
+              {mode === "none" ? (
+                <span className="text-xl font-extrabold tracking-tight text-white">{western}</span>
+              ) : (
+                <span className="text-xl font-extrabold tracking-tight text-white">
+                  {relative} <span className="text-sm font-semibold text-[#e8e5dc]">({western})</span>
+                </span>
+              )}
+              <span className="font-[family-name:var(--font-mono)] tabular-nums text-xs text-[#f6b233]">
+                {hz} Hz ({cents >= 0 ? "+" : ""}{cents}¢)
+              </span>
+            </>
+          )}
         </div>
 
-        {/* Graph Scale selector: each click adds or removes 1 note */}
-        <div className="flex items-center gap-2 bg-slate-900 border border-slate-800 px-3 py-1.5 rounded-xl">
-          <span className="text-xs text-slate-400">Scale:</span>
+        {/* Graph Scale selector */}
+        <div className="flex items-center gap-2 bg-[#282a2d] border border-[#e59a18] px-3 py-1.5 rounded-md">
+          <span className="text-xs text-[#8a8c91]">Scale:</span>
           <button
             type="button"
             onClick={() => onChangeNoteCount(Math.max(MIN_NOTE_COUNT, noteCount - 1))}
             disabled={noteCount <= MIN_NOTE_COUNT}
             title="Show 1 fewer note"
-            className="w-6 h-6 rounded-md bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 font-bold text-sm flex items-center justify-center cursor-pointer disabled:cursor-not-allowed"
+            className="w-6 h-6 rounded-sm bg-[#333539] hover:bg-[#3e4045] disabled:opacity-40 text-[#f6b233] font-bold text-sm flex items-center justify-center cursor-pointer disabled:cursor-not-allowed transition-colors"
           >
             −
           </button>
-          <span className="text-xs font-semibold text-slate-200 min-w-[54px] text-center">
+          <span className="font-[family-name:var(--font-mono)] tabular-nums text-xs font-semibold text-white min-w-[60px] text-center">
             {noteCount} notes
           </span>
           <button
@@ -413,7 +425,7 @@ function PitchGraph({
             onClick={() => onChangeNoteCount(Math.min(MAX_NOTE_COUNT, noteCount + 1))}
             disabled={noteCount >= MAX_NOTE_COUNT}
             title="Show 1 more note"
-            className="w-6 h-6 rounded-md bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 font-bold text-sm flex items-center justify-center cursor-pointer disabled:cursor-not-allowed"
+            className="w-6 h-6 rounded-sm bg-[#333539] hover:bg-[#3e4045] disabled:opacity-40 text-[#f6b233] font-bold text-sm flex items-center justify-center cursor-pointer disabled:cursor-not-allowed transition-colors"
           >
             +
           </button>
@@ -421,7 +433,7 @@ function PitchGraph({
       </div>
 
       {/* Unobstructed Pitch Graph Canvas */}
-      <div className="w-full h-[58vh] min-h-[360px] bg-slate-900/90 border border-slate-800 rounded-2xl overflow-hidden">
+      <div className="w-full h-[58vh] min-h-[360px] bg-[#282a2d] border border-[#e59a18] rounded-sm overflow-hidden">
         <canvas ref={canvasRef} className="w-full h-full block" />
       </div>
     </div>
@@ -437,22 +449,21 @@ export default function Home() {
   const { listening, error, note, range, setRange, start, orb, track, bar, vol, history } = usePitchTracker(threshold);
 
   const { midi, hz, cents } = note;
-  const western = midi !== null ? midiToWestern(midi) : "--";
-  const relative = midi !== null && mode !== "none" ? SYSTEMS[mode][(((midi - root) % 12) + 12) % 12] : "--";
-  const inTune = listening && midi !== null && Math.abs(cents) <= 7;
+  const western = midi !== null ? midiToWestern(midi) : "";
+  const relative = midi !== null && mode !== "none" ? SYSTEMS[mode][(((midi - root) % 12) + 12) % 12] : "";
   const thresholdPct = Math.min(100, (threshold / MAX_RMS) * 100);
   const hasRange = range.min !== null && range.max !== null;
 
   return (
-    <main className="min-h-screen bg-slate-950 text-white flex flex-col items-center justify-center gap-6 p-4">
+    <main className="min-h-screen bg-[#1e1f21] text-[#f6b233] flex flex-col items-center justify-center gap-6 p-4">
       {/* Scale controls */}
-      <div className="flex flex-wrap items-center justify-center gap-3 bg-slate-900 px-4 py-2.5 rounded-xl border border-slate-800">
+      <div className="flex flex-wrap items-center justify-center gap-3 bg-[#282a2d] px-4 py-2.5 rounded-md border border-[#e59a18]">
         <div className="flex items-center gap-2">
-          <label className="text-xs text-slate-400">System:</label>
+          <label className="text-xs text-[#8a8c91]">System:</label>
           <select
             value={mode}
             onChange={(e) => setMode(e.target.value as Mode)}
-            className="bg-slate-800 text-slate-200 text-sm font-medium px-2.5 py-1 rounded-lg outline-none cursor-pointer"
+            className="bg-[#333539] text-white text-sm font-medium px-2.5 py-1 rounded outline-none cursor-pointer"
           >
             <option value="none">Note Only (C D E)</option>
             <option value="sargam">Sargam (Sa Re Ga)</option>
@@ -462,13 +473,13 @@ export default function Home() {
 
         {mode !== "none" && (
           <>
-            <div className="h-4 w-[1px] bg-slate-700" />
+            <div className="h-4 w-[1px] bg-[#3e4045]" />
             <div className="flex items-center gap-2">
-              <label className="text-xs text-slate-400">{mode === "sargam" ? "Root (Sa):" : "Root (Do):"}</label>
+              <label className="text-xs text-[#8a8c91]">{mode === "sargam" ? "Root (Sa):" : "Root (Do):"}</label>
               <select
                 value={root}
                 onChange={(e) => setRoot(Number(e.target.value))}
-                className="bg-slate-800 text-emerald-400 text-sm font-semibold px-2.5 py-1 rounded-lg outline-none cursor-pointer"
+                className="bg-[#333539] text-[#f6b233] text-sm font-semibold px-2.5 py-1 rounded outline-none cursor-pointer"
               >
                 {NOTES.map((name, i) => (
                   <option key={name} value={i}>{name}</option>
@@ -478,12 +489,14 @@ export default function Home() {
           </>
         )}
 
-        <div className="h-4 w-[1px] bg-slate-700" />
+        <div className="h-4 w-[1px] bg-[#3e4045]" />
         <button
           onClick={() => setShowGraph((v) => !v)}
           aria-pressed={showGraph}
-          className={`text-sm font-semibold px-3 py-1 rounded-lg cursor-pointer transition-colors ${
-            showGraph ? "bg-emerald-500 text-slate-950 hover:bg-emerald-400" : "bg-slate-800 text-slate-200 hover:bg-slate-700"
+          className={`text-sm font-semibold px-3 py-1 rounded cursor-pointer transition-colors ${
+            showGraph
+              ? "bg-[#e59a18] text-[#1e1f21] hover:bg-[#f0a726]"
+              : "bg-[#333539] text-[#f6b233] hover:bg-[#3e4045]"
           }`}
         >
           Graph
@@ -498,17 +511,17 @@ export default function Home() {
           root={root}
           noteCount={noteCount}
           onChangeNoteCount={setNoteCount}
+          midi={midi}
           western={western}
           relative={relative}
           hz={hz}
           cents={cents}
-          inTune={inTune}
         />
       ) : (
-        <div className="relative flex items-center justify-center w-full max-w-[540px] h-48 my-2">
+        <div className="relative flex items-center justify-center w-full max-w-[660px] h-56 my-2">
           <div
             ref={track}
-            className="absolute inset-x-0 h-16 rounded-full bg-slate-900/90 border-2 border-slate-800 flex items-center justify-between px-5 text-sm font-bold text-slate-500 select-none"
+            className="absolute inset-x-0 h-[68px] rounded-full bg-[#282a2d] border-2 border-[#e59a18] flex items-center justify-between px-6 font-sans text-3xl font-black leading-none text-[#f6b233] select-none"
           >
             <span>♭</span>
             <span>♯</span>
@@ -516,44 +529,48 @@ export default function Home() {
 
           <div
             ref={orb}
-            className="absolute z-10 w-10 h-10 rounded-full border-2 border-white/90 pointer-events-none transition-opacity duration-150"
+            className="absolute z-10 w-11 h-11 rounded-full border-2 border-[#e8e5dc]/90 pointer-events-none transition-opacity duration-150"
             style={{ opacity: 0 }}
           />
 
-          <div
-            className={`relative z-20 shrink-0 w-44 h-44 rounded-full flex flex-col items-center justify-center border-4 transition-colors duration-150 ${
-              inTune
-                ? "bg-slate-950 border-emerald-400 text-emerald-300 shadow-[0_0_30px_rgba(16,185,129,0.3)]"
-                : "bg-slate-950 border-slate-700 text-white"
-            }`}
-          >
-            {mode === "none" ? (
-              <span className="text-5xl font-extrabold">{western}</span>
+          <div className="relative z-20 shrink-0 w-52 h-52 rounded-full bg-[#1e1f21] flex flex-col items-center justify-center border-4 border-[#e59a18] px-5 text-center">
+            {midi === null ? (
+              <span className="text-2xl font-bold tracking-tight text-[#f6b233]">Sing a note</span>
             ) : (
               <>
-                <span className="text-5xl font-extrabold">{relative}</span>
-                <span className="text-lg font-semibold text-slate-300 mt-1">{western}</span>
+                {mode === "none" ? (
+                  <span className="text-5xl font-extrabold leading-none tracking-tight text-white">{western}</span>
+                ) : (
+                  <>
+                    <span className="text-5xl font-extrabold leading-none tracking-tight text-white">{relative}</span>
+                    <span className="text-base font-semibold leading-tight text-[#e8e5dc] mt-1.5">{western}</span>
+                  </>
+                )}
+                <span className="font-[family-name:var(--font-mono)] tabular-nums text-xs text-[#f6b233] mt-2">
+                  {hz} Hz ({cents >= 0 ? "+" : ""}{cents}¢)
+                </span>
               </>
             )}
-            <span className="text-xs text-slate-400 mt-1.5">
-              {hz > 0 ? `${hz} Hz (${cents >= 0 ? "+" : ""}${cents}¢)` : "Sing a note"}
-            </span>
           </div>
         </div>
       )}
 
       {/* Vocal range */}
-      <div className="w-64 bg-slate-900 border border-slate-800 rounded-xl p-3 flex items-center justify-between">
+      <div className="w-80 bg-[#282a2d] border border-[#e59a18] rounded-md px-4 py-3.5 flex items-center justify-between gap-4">
         <div>
-          <p className="text-xs text-slate-400">Detected Vocal Range</p>
-          <p className="text-base font-bold text-slate-200">
-            {hasRange ? `${midiToWestern(range.min!)} — ${midiToWestern(range.max!)}` : "Sing low & high notes"}
-          </p>
+          <p className="text-xs text-[#8a8c91]">Detected Vocal Range</p>
+          {hasRange ? (
+            <p className="font-[family-name:var(--font-mono)] text-xl font-bold tracking-wide text-white mt-0.5">
+              {midiToWestern(range.min!)} — {midiToWestern(range.max!)}
+            </p>
+          ) : (
+            <p className="text-sm font-medium text-[#e8e5dc] mt-1">Sing low &amp; high notes</p>
+          )}
         </div>
         {hasRange && (
           <button
             onClick={() => setRange({ min: null, max: null })}
-            className="text-xs text-slate-400 hover:text-white underline cursor-pointer"
+            className="px-3 py-1.5 rounded bg-[#333539] hover:bg-[#3e4045] text-sm font-semibold text-[#f6b233] cursor-pointer transition-colors shrink-0"
           >
             Reset
           </button>
@@ -561,16 +578,18 @@ export default function Home() {
       </div>
 
       {/* Noise threshold + live volume meter */}
-      <div className="w-64 flex flex-col gap-2">
-        <label className="text-sm text-slate-400 flex justify-between">
+      <div className="w-80 flex flex-col gap-2">
+        <label className="text-sm text-white flex justify-between">
           <span>Noise Threshold</span>
-          <span>{thresholdPct.toFixed(1)}%</span>
+          <span className="font-[family-name:var(--font-mono)] tabular-nums">
+            {thresholdPct.toFixed(1)}%
+          </span>
         </label>
 
-        <div className="relative w-full h-2.5 bg-slate-800 rounded-full overflow-hidden">
-          <div ref={bar} className="h-full bg-emerald-400 transition-none" style={{ width: "0%" }} />
+        <div className="relative w-full h-2.5 bg-[#333539] rounded-sm overflow-hidden">
+          <div ref={bar} className="h-full bg-[#e59a18] transition-none" style={{ width: "0%" }} />
           <div
-            className="absolute top-0 bottom-0 w-0.5 bg-white shadow-[0_0_4px_#fff]"
+            className="absolute top-0 bottom-0 w-0.5 bg-[#ebd5b3]"
             style={{ left: `${thresholdPct}%` }}
           />
         </div>
@@ -582,18 +601,23 @@ export default function Home() {
           step="0.001"
           value={threshold}
           onChange={(e) => setThreshold(parseFloat(e.target.value))}
-          className="accent-emerald-400"
+          className="accent-[#e59a18]"
         />
 
-        <span ref={vol} className="text-xs text-slate-500 text-right">Vol: 0.0%</span>
+        <span
+          ref={vol}
+          className="font-[family-name:var(--font-mono)] tabular-nums text-xs text-[#8a8c91] text-right"
+        >
+          Vol: 0.0%
+        </span>
       </div>
 
-      {error && <p className="text-sm text-red-400 max-w-64 text-center">{error}</p>}
+      {error && <p className="text-sm text-[#ca4754] max-w-80 text-center">{error}</p>}
 
       {!listening && (
         <button
           onClick={start}
-          className="px-6 py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold cursor-pointer"
+          className="px-6 py-3 rounded-md bg-[#e59a18] hover:bg-[#f0a726] text-[#1e1f21] font-semibold cursor-pointer transition-colors"
         >
           Start Microphone
         </button>
